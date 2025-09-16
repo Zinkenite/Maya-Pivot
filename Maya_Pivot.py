@@ -2,14 +2,15 @@ bl_info = {
     "name": "Maya Pivot",
     "category": "Mesh",
     "author": "Zinkenite",
-    "description": "Implements features for the 3D cursor inspired by Maya's pivot system",
-    "version": (1, 0),
+    "description": "Implements features for the 3D cursor inspired by Maya's pivot system (Face/Edge/Vertex support)",
+    "version": (1, 1),
 }
 
 import bpy
 import bmesh
-from mathutils import Vector, Matrix, Euler
+from mathutils import Vector, Euler
 import math
+
 
 class MayaPivotProperties(bpy.types.PropertyGroup):
     align_to_closest_z: bpy.props.BoolProperty(
@@ -22,6 +23,17 @@ class MayaPivotProperties(bpy.types.PropertyGroup):
         description="Move cursor to selection",
         default=True
     )
+    selection_mode: bpy.props.EnumProperty(
+        name="Selection Mode",
+        description="Choose how pivot placement is calculated",
+        items=[
+            ('AUTO', "Auto", "Face > Edge > Vertex"),
+            ('FACE', "Face", "Use selected faces"),
+            ('EDGE', "Edge", "Use selected edges"),
+            ('VERT', "Vertex", "Use selected vertices"),
+        ],
+        default='AUTO'
+    )
 
 
 class OBJECT_OT_MayaPivotPlacement(bpy.types.Operator):
@@ -29,24 +41,57 @@ class OBJECT_OT_MayaPivotPlacement(bpy.types.Operator):
     bl_label = "Maya Pivot Cursor Placement"
     bl_options = {'REGISTER', 'UNDO'}
 
-    def get_selection_data(self, context, bm):
+    def get_selection_data(self, context, bm, mode):
         location = Vector((0, 0, 0))
         normal = Vector((0, 0, 0))
         count = 0
 
         selected_faces = [f for f in bm.faces if f.select]
+        selected_edges = [e for e in bm.edges if e.select]
+        selected_verts = [v for v in bm.verts if v.select]
 
-        if selected_faces:
+        # -------------------------------
+        # FACE MODE
+        # -------------------------------
+        if (mode == 'FACE' or (mode == 'AUTO' and selected_faces)):
             for face in selected_faces:
                 location += face.calc_center_median()
-                normal = face.normal
+                normal += face.normal
+                count += 1
+
+        # -------------------------------
+        # EDGE MODE
+        # -------------------------------
+        elif (mode == 'EDGE' or (mode == 'AUTO' and selected_edges)):
+            for edge in selected_edges:
+                center = (edge.verts[0].co + edge.verts[1].co) / 2
+                location += center
+                edge_dir = (edge.verts[1].co - edge.verts[0].co).normalized()
+                normal += edge_dir
+                count += 1
+
+        # -------------------------------
+        # VERTEX MODE
+        # -------------------------------
+        elif (mode == 'VERT' or (mode == 'AUTO' and selected_verts)):
+            for vert in selected_verts:
+                location += vert.co
+                if vert.link_faces:
+                    avg = Vector((0, 0, 0))
+                    for f in vert.link_faces:
+                        avg += f.normal
+                    if avg.length > 0:
+                        avg.normalize()
+                    normal += avg
+                else:
+                    normal += Vector((0, 0, 1))
                 count += 1
 
         if count == 0:
             return None, None
 
         location /= count
-        normal = normal.normalized()
+        normal = normal.normalized() if normal.length > 0 else Vector((0, 0, 1))
 
         return location, normal
 
@@ -78,14 +123,14 @@ class OBJECT_OT_MayaPivotPlacement(bpy.types.Operator):
 
     def execute(self, context):
         obj = context.active_object
-
         bm = bmesh.from_edit_mesh(obj.data)
         original_orientation = context.scene.transform_orientation_slots[0].type
 
-        location, normal = self.get_selection_data(context, bm)
+        props = context.scene.maya_pivot_props
+        location, normal = self.get_selection_data(context, bm, props.selection_mode)
 
         if location is None:
-            self.report({'WARNING'}, "No elements selected")
+            self.report({'WARNING'}, "No valid elements selected")
             return {'CANCELLED'}
 
         try:
@@ -97,8 +142,6 @@ class OBJECT_OT_MayaPivotPlacement(bpy.types.Operator):
         world_matrix = obj.matrix_world
         world_location = world_matrix @ location
         orientation_matrix = context.scene.transform_orientation_slots[0].custom_orientation.matrix
-
-        props = context.scene.maya_pivot_props
 
         if props.move_cursor:
             context.scene.cursor.location = world_location
@@ -122,6 +165,7 @@ class OBJECT_OT_MayaPivotPlacement(bpy.types.Operator):
 
         return {'FINISHED'}
 
+
 class VIEW3D_PT_MayaPivotPanel(bpy.types.Panel):
     bl_label = "Maya Pivot"
     bl_idname = "VIEW3D_PT_maya_pivot"
@@ -139,9 +183,11 @@ class VIEW3D_PT_MayaPivotPanel(bpy.types.Panel):
         layout = self.layout
         props = context.scene.maya_pivot_props
 
+        layout.prop(props, "selection_mode", text="Mode")
         layout.prop(props, "align_to_closest_z")
         layout.prop(props, "move_cursor")
         layout.operator("object.maya_pivot_placement", text="Apply Maya Pivot", icon='PIVOT_CURSOR')
+
 
 def register():
     bpy.utils.register_class(MayaPivotProperties)
@@ -149,11 +195,13 @@ def register():
     bpy.utils.register_class(VIEW3D_PT_MayaPivotPanel)
     bpy.types.Scene.maya_pivot_props = bpy.props.PointerProperty(type=MayaPivotProperties)
 
+
 def unregister():
     bpy.utils.unregister_class(MayaPivotProperties)
     bpy.utils.unregister_class(OBJECT_OT_MayaPivotPlacement)
     bpy.utils.unregister_class(VIEW3D_PT_MayaPivotPanel)
     del bpy.types.Scene.maya_pivot_props
+
 
 if __name__ == "__main__":
     register()
